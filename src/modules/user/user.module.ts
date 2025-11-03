@@ -1,18 +1,26 @@
-import { Module } from '@nestjs/common';
-import { TypeOrmModule } from '@nestjs/typeorm';
-import { UserService } from './user.service';
-import { UserController } from './user.controller';
-import { User } from './entities/user.entity';
+import { Module } from '@nestjs/common'
+import { TypeOrmModule } from '@nestjs/typeorm'
 
-/**
- * 用户模块
- * 封装用户相关的所有功能
- * 包括控制器、服务和实体
- */
+import { MenuModule } from '../system/menu/menu.module'
+import { ParamConfigModule } from '../system/param-config/param-config.module'
+
+import { RoleModule } from '../system/role/role.module'
+
+import { UserController } from './user.controller'
+import { UserEntity } from './user.entity'
+import { UserService } from './user.service'
+
+const providers = [UserService]
+
 @Module({
-  imports: [TypeOrmModule.forFeature([User])],  // 注册 User 实体到 TypeORM
-  controllers: [UserController],                // 注册用户控制器
-  providers: [UserService],                     // 注册用户服务
-  exports: [UserService],                       // 导出用户服务供其他模块使用
+  imports: [
+    TypeOrmModule.forFeature([UserEntity]),
+    RoleModule,
+    MenuModule,
+    ParamConfigModule,
+  ],
+  controllers: [UserController],
+  providers: [...providers],
+  exports: [TypeOrmModule, ...providers],
 })
 export class UserModule {}

@@ -1,49 +1,89 @@
-import { Module } from '@nestjs/common';
-import { TypeOrmModule } from '@nestjs/typeorm';
-import { ConfigModule as NestConfigModule } from '@nestjs/config';
-import { AppController } from './app.controller';
-import { AppService } from './app.service';
-import { ConfigModule } from './config/config.module';
-import { UserModule } from './modules/user/user.module';
-import { User } from './modules/user/entities/user.entity';
-import { RoleModule } from './modules/role/role.module';
-import { Role } from './modules/role/entities/role.entity';
-import { AuthModule } from './modules/auth/auth.module';
+import type { FastifyRequest } from 'fastify'
 
-/**
- * 应用根模块
- * 负责整合所有功能模块和配置数据库连接
- */
+import { ClassSerializerInterceptor, Module } from '@nestjs/common'
+import { ConfigModule } from '@nestjs/config'
+
+import { APP_FILTER, APP_GUARD, APP_INTERCEPTOR } from '@nestjs/core'
+import { ThrottlerGuard } from '@nestjs/throttler'
+import { ClsModule } from 'nestjs-cls'
+
+import config from '~/config'
+import { SharedModule } from '~/shared/shared.module'
+
+import { AllExceptionsFilter } from './common/filters/any-exception.filter'
+
+import { IdempotenceInterceptor } from './common/interceptors/idempotence.interceptor'
+import { TimeoutInterceptor } from './common/interceptors/timeout.interceptor'
+import { TransformInterceptor } from './common/interceptors/transform.interceptor'
+import { AuthModule } from './modules/auth/auth.module'
+import { JwtAuthGuard } from './modules/auth/guards/jwt-auth.guard'
+import { RbacGuard } from './modules/auth/guards/rbac.guard'
+import { GeneratorModule } from './modules/generator/generator.module'
+import { HealthModule } from './modules/health/health.module'
+import { NetdiskModule } from './modules/netdisk/netdisk.module'
+import { SseModule } from './modules/sse/sse.module'
+import { SystemModule } from './modules/system/system.module'
+import { TasksModule } from './modules/tasks/tasks.module'
+import { TodoModule } from './modules/todo/todo.module'
+import { ToolsModule } from './modules/tools/tools.module'
+import { DatabaseModule } from './shared/database/database.module'
+
+import { SocketModule } from './socket/socket.module'
+
 @Module({
   imports: [
-    // 配置模块 - 加载环境变量
-    // isGlobal: true 使配置在整个应用中全局可用
-    NestConfigModule.forRoot({
+    ConfigModule.forRoot({
       isGlobal: true,
+      expandVariables: true,
+      // 指定多个 env 文件时，第一个优先级最高
+      envFilePath: ['.env.local', `.env.${process.env.NODE_ENV}`, '.env'],
+      load: [...Object.values(config)],
     }),
-    
-    // TypeORM 数据库配置
-    TypeOrmModule.forRoot({
-      type: 'mysql',                                              // 数据库类型
-      host: process.env.DB_HOST || '47.107.80.151',              // 数据库主机地址
-      port: parseInt(process.env.DB_PORT || '3306', 10),         // 数据库端口
-      username: process.env.DB_USERNAME || 'uCodeGener',         // 数据库用户名
-      password: process.env.DB_PASSWORD || '',                   // 数据库密码
-      database: process.env.DB_DATABASE || 'ucodegener',         // 数据库名称
-      entities: [User, Role],                                    // 注册所有实体
-      synchronize: process.env.NODE_ENV === 'development',       // 开发环境自动同步表结构(生产环境应设为 false)
-      logging: process.env.NODE_ENV === 'development',           // 开发环境启用 SQL 日志
+    // 启用 CLS 上下文
+    ClsModule.forRoot({
+      global: true,
+      // https://github.com/Papooch/nestjs-cls/issues/92
+      interceptor: {
+        mount: true,
+        setup: (cls, context) => {
+          const req = context.switchToHttp().getRequest<FastifyRequest<{ Params: { id?: string } }>>()
+          if (req.params?.id && req.body) {
+            // 供自定义参数验证器(UniqueConstraint)使用
+            cls.set('operateId', Number.parseInt(req.params.id))
+          }
+        },
+      },
     }),
-    
-    // 自定义配置模块
-    ConfigModule,
-    
-    // 业务功能模块
-    UserModule,    // 用户管理模块
-    RoleModule,    // 角色管理模块
-    AuthModule,    // 认证模块
+    SharedModule,
+    DatabaseModule,
+
+    AuthModule,
+    SystemModule,
+    TasksModule.forRoot(),
+    ToolsModule,
+    SocketModule,
+    HealthModule,
+    SseModule,
+    NetdiskModule,
+
+    // biz
+    GeneratorModule,
+    // end biz
+
+    TodoModule,
   ],
-  controllers: [AppController],  // 根控制器
-  providers: [AppService],       // 根服务
+  providers: [
+    { provide: APP_FILTER, useClass: AllExceptionsFilter },
+
+    { provide: APP_INTERCEPTOR, useClass: ClassSerializerInterceptor },
+    { provide: APP_INTERCEPTOR, useClass: TransformInterceptor },
+    { provide: APP_INTERCEPTOR, useFactory: () => new TimeoutInterceptor(15 * 1000) },
+    { provide: APP_INTERCEPTOR, useClass: IdempotenceInterceptor },
+
+    { provide: APP_GUARD, useClass: JwtAuthGuard },
+    { provide: APP_GUARD, useClass: RbacGuard },
+    { provide: APP_GUARD, useClass: ThrottlerGuard },
+
+  ],
 })
 export class AppModule {}

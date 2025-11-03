@@ -1,130 +1,81 @@
-import {
-  Controller,
-  Get,
-  Post,
-  Body,
-  Patch,
-  Param,
-  Delete,
-  ParseIntPipe,
-  HttpCode,
-  HttpStatus,
-} from '@nestjs/common';
-import { ApiTags, ApiOperation, ApiResponse, ApiParam } from '@nestjs/swagger';
-import { UserService } from './user.service';
-import { CreateUserDto } from './dto/create-user.dto';
-import { UpdateUserDto } from './dto/update-user.dto';
-import { User } from './entities/user.entity';
+import { Body, Controller, Delete, Get, Param, ParseArrayPipe, Post, Put, Query } from '@nestjs/common'
+import { ApiOperation, ApiParam, ApiTags } from '@nestjs/swagger'
 
-/**
- * 用户控制器
- * 处理用户相关的 HTTP 请求
- * 路由前缀: /api/users
- */
-@ApiTags('users')         // Swagger 文档标签
-@Controller('users')      // 路由前缀
+import { ApiResult } from '~/common/decorators/api-result.decorator'
+import { IdParam } from '~/common/decorators/id-param.decorator'
+import { ApiSecurityAuth } from '~/common/decorators/swagger.decorator'
+import { MenuService } from '~/modules/system/menu/menu.service'
+
+import { definePermission, Perm } from '../auth/decorators/permission.decorator'
+
+import { UserPasswordDto } from './dto/password.dto'
+import { UserDto, UserQueryDto, UserUpdateDto } from './dto/user.dto'
+import { UserEntity } from './user.entity'
+import { UserService } from './user.service'
+
+export const permissions = definePermission('system:user', {
+  LIST: 'list',
+  CREATE: 'create',
+  READ: 'read',
+  UPDATE: 'update',
+  DELETE: 'delete',
+
+  PASSWORD_UPDATE: 'password:update',
+  PASSWORD_RESET: 'pass:reset',
+} as const)
+
+@ApiTags('System - 用户模块')
+@ApiSecurityAuth()
+@Controller('users')
 export class UserController {
-  /**
-   * 构造函数
-   * 注入 UserService 用于处理业务逻辑
-   */
-  constructor(private readonly userService: UserService) {}
+  constructor(
+    private userService: UserService,
+    private menuService: MenuService,
+  ) {}
 
-  /**
-   * 创建新用户
-   * POST /api/users
-   * @param createUserDto - 创建用户的数据
-   * @returns 创建成功的用户实体
-   */
-  @Post()
-  @ApiOperation({ summary: 'Create a new user' })
-  @ApiResponse({
-    status: 201,
-    description: 'User created successfully',
-    type: User,
-  })
-  @ApiResponse({ status: 400, description: 'Bad request' })
-  @ApiResponse({ status: 409, description: 'Username already exists' })
-  create(@Body() createUserDto: CreateUserDto): Promise<User> {
-    return this.userService.create(createUserDto);
-  }
-
-  /**
-   * 获取所有用户列表
-   * GET /api/users
-   * @returns 用户数组
-   */
   @Get()
-  @ApiOperation({ summary: 'Get all users' })
-  @ApiResponse({
-    status: 200,
-    description: 'List of all users',
-    type: [User],
-  })
-  findAll(): Promise<User[]> {
-    return this.userService.findAll();
+  @ApiOperation({ summary: '获取用户列表' })
+  @ApiResult({ type: [UserEntity], isPage: true })
+  @Perm(permissions.LIST)
+  async list(@Query() dto: UserQueryDto) {
+    return this.userService.list(dto)
   }
 
-  /**
-   * 根据ID获取单个用户
-   * GET /api/users/:id
-   * @param id - 用户ID
-   * @returns 用户实体
-   */
   @Get(':id')
-  @ApiOperation({ summary: 'Get a user by ID' })
-  @ApiParam({ name: 'id', description: 'User ID', type: Number })
-  @ApiResponse({
-    status: 200,
-    description: 'User found',
-    type: User,
-  })
-  @ApiResponse({ status: 404, description: 'User not found' })
-  findOne(@Param('id', ParseIntPipe) id: number): Promise<User> {
-    return this.userService.findOne(id);
+  @ApiOperation({ summary: '查询用户' })
+  @Perm(permissions.READ)
+  async read(@IdParam() id: number) {
+    return this.userService.info(id)
   }
 
-  /**
-   * 更新用户信息
-   * PATCH /api/users/:id
-   * @param id - 用户ID
-   * @param updateUserDto - 要更新的用户数据
-   * @returns 更新后的用户实体
-   */
-  @Patch(':id')
-  @ApiOperation({ summary: 'Update a user' })
-  @ApiParam({ name: 'id', description: 'User ID', type: Number })
-  @ApiResponse({
-    status: 200,
-    description: 'User updated successfully',
-    type: User,
-  })
-  @ApiResponse({ status: 404, description: 'User not found' })
-  @ApiResponse({ status: 409, description: 'Username already exists' })
-  update(
-    @Param('id', ParseIntPipe) id: number,
-    @Body() updateUserDto: UpdateUserDto,
-  ): Promise<User> {
-    return this.userService.update(id, updateUserDto);
+  @Post()
+  @ApiOperation({ summary: '新增用户' })
+  @Perm(permissions.CREATE)
+  async create(@Body() dto: UserDto): Promise<void> {
+    await this.userService.create(dto)
   }
 
-  /**
-   * 删除用户
-   * DELETE /api/users/:id
-   * @param id - 用户ID
-   * @returns 被删除的用户实体
-   */
+  @Put(':id')
+  @ApiOperation({ summary: '更新用户' })
+  @Perm(permissions.UPDATE)
+  async update(@IdParam() id: number, @Body() dto: UserUpdateDto): Promise<void> {
+    await this.userService.update(id, dto)
+    await this.menuService.refreshPerms(id)
+  }
+
   @Delete(':id')
-  @HttpCode(HttpStatus.OK)
-  @ApiOperation({ summary: 'Delete a user' })
-  @ApiParam({ name: 'id', description: 'User ID', type: Number })
-  @ApiResponse({
-    status: 200,
-    description: 'User deleted successfully',
-    type: User,
-  })
-  @ApiResponse({ status: 404, description: 'User not found' })
-  remove(@Param('id', ParseIntPipe) id: number): Promise<User> {
-    return this.userService.remove(id);
+  @ApiOperation({ summary: '删除用户' })
+  @ApiParam({ name: 'id', type: String, schema: { oneOf: [{ type: 'string' }, { type: 'number' }] } })
+  @Perm(permissions.DELETE)
+  async delete(@Param('id', new ParseArrayPipe({ items: Number, separator: ',' })) ids: number[]): Promise<void> {
+    await this.userService.delete(ids)
+    await this.userService.multiForbidden(ids)
+  }
+
+  @Post(':id/password')
+  @ApiOperation({ summary: '更改用户密码' })
+  @Perm(permissions.PASSWORD_UPDATE)
+  async password(@IdParam() id: number, @Body() dto: UserPasswordDto): Promise<void> {
+    await this.userService.forceUpdatePassword(id, dto.password)
   }
 }

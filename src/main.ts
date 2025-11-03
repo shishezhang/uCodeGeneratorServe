@@ -1,67 +1,108 @@
-import { NestFactory } from '@nestjs/core';
-import { ValidationPipe, Logger } from '@nestjs/common';
-import { SwaggerModule, DocumentBuilder } from '@nestjs/swagger';
-import { AppModule } from './app.module';
-import { HttpExceptionFilter } from './common/filters/http-exception.filter';
-import { TransformInterceptor } from './common/interceptors/transform.interceptor';
+import type { ConfigKeyPaths } from './config'
+import cluster from 'node:cluster'
 
-/**
- * 应用启动函数
- * 负责创建 NestJS 应用实例并进行全局配置
- */
+import path from 'node:path'
+import {
+  HttpStatus,
+  Logger,
+  UnprocessableEntityException,
+  ValidationPipe,
+} from '@nestjs/common'
+import { ConfigService } from '@nestjs/config'
+import { NestFactory } from '@nestjs/core'
+
+import { NestFastifyApplication } from '@nestjs/platform-fastify'
+
+import { useContainer } from 'class-validator'
+
+import { AppModule } from './app.module'
+import { fastifyApp } from './common/adapters/fastify.adapter'
+import { RedisIoAdapter } from './common/adapters/socket.adapter'
+import { LoggingInterceptor } from './common/interceptors/logging.interceptor'
+import { isDev, isMainProcess } from './global/env'
+import { setupSwagger } from './setup-swagger'
+import { LoggerService } from './shared/logger/logger.service'
+
+declare const module: any
+
 async function bootstrap() {
-  // 创建日志记录器
-  const logger = new Logger('Bootstrap');
-  
-  // 创建 NestJS 应用实例
-  const app = await NestFactory.create(AppModule);
+  const app = await NestFactory.create<NestFastifyApplication>(
+    AppModule,
+    fastifyApp,
+    {
+      bufferLogs: true,
+      snapshot: true,
+      // forceCloseConnections: true,
+    },
+  )
 
-  // 设置全局路由前缀为 'api'
-  // 所有路由将以 /api 开头，例如: /api/users, /api/roles
-  app.setGlobalPrefix('api');
+  const configService = app.get(ConfigService<ConfigKeyPaths>)
 
-  // 配置全局验证管道
-  // 用于自动验证所有传入的请求数据
+  const { port, globalPrefix } = configService.get('app', { infer: true })
+
+  // class-validator 的 DTO 类中注入 nest 容器的依赖 (用于自定义验证器)
+  useContainer(app.select(AppModule), { fallbackOnErrors: true })
+
+  // 允许跨域
+  app.enableCors({
+    origin: '*',
+    credentials: true,
+    methods: ['GET', 'POST', 'PUT', 'DELETE', 'PATCH', 'OPTIONS'], // 明确允许方法
+    allowedHeaders: ['Content-Type', 'Authorization', 'Accept'], // 按需配置允许的请求头
+  })
+
+  app.setGlobalPrefix(globalPrefix)
+  app.useStaticAssets({ root: path.join(__dirname, '..', 'public') })
+  // Starts listening for shutdown hooks
+  !isDev && app.enableShutdownHooks()
+
+  if (isDev) {
+    app.useGlobalInterceptors(new LoggingInterceptor())
+  }
+
   app.useGlobalPipes(
     new ValidationPipe({
-      whitelist: true,              // 自动删除未在 DTO 中定义的属性
-      forbidNonWhitelisted: true,   // 如果存在未定义的属性，抛出错误
-      transform: true,              // 自动将请求数据转换为 DTO 类型
-      transformOptions: {
-        enableImplicitConversion: true,  // 启用隐式类型转换
-      },
+      transform: true,
+      whitelist: true,
+      transformOptions: { enableImplicitConversion: true },
+      // forbidNonWhitelisted: true, // 禁止 无装饰器验证的数据通过
+      errorHttpStatusCode: HttpStatus.UNPROCESSABLE_ENTITY,
+      stopAtFirstError: true,
+      exceptionFactory: errors =>
+        new UnprocessableEntityException(
+          errors.map((e) => {
+            const rule = Object.keys(e.constraints!)[0]
+            const msg = e.constraints![rule]
+            return msg
+          })[0],
+        ),
     }),
-  );
+  )
 
-  // 配置全局异常过滤器
-  // 统一处理所有未捕获的异常，返回标准化的错误响应
-  app.useGlobalFilters(new HttpExceptionFilter());
+  app.useWebSocketAdapter(new RedisIoAdapter(app))
 
-  // 配置全局响应拦截器
-  // 将所有响应统一包装成 { status, msg, data } 格式
-  app.useGlobalInterceptors(new TransformInterceptor());
+  const printSwaggerLog = setupSwagger(app, configService)
 
-  // 配置 Swagger API 文档
-  const config = new DocumentBuilder()
-    .setTitle('uCode Generator API')                      // API 文档标题
-    .setDescription('RESTful API for uCode Generator')    // API 文档描述
-    .setVersion('1.0')                                    // API 版本
-    .addBearerAuth()                                      // 添加 Bearer Token 认证支持
-    .addTag('users')                                      // 添加用户模块标签
-    .addTag('roles')                                      // 添加角色模块标签
-    .build();
-  const document = SwaggerModule.createDocument(app, config);
-  // 在 /api-docs 路径下提供 Swagger UI
-  SwaggerModule.setup('api-docs', app, document);
+  await app.listen(port, '0.0.0.0', async () => {
+    app.useLogger(app.get(LoggerService))
+    const url = await app.getUrl()
+    const { pid } = process
+    const env = cluster.isPrimary
+    const prefix = env ? 'P' : 'W'
 
-  // 从环境变量获取端口号，默认为 3000
-  const port = process.env.PORT ?? 3000;
-  await app.listen(port);
-  
-  // 输出应用启动信息
-  logger.log(`Application is running on: http://localhost:${port}`);
-  logger.log(`Swagger documentation: http://localhost:${port}/api-docs`);
+    if (!isMainProcess)
+      return
+
+    printSwaggerLog?.()
+
+    const logger = new Logger('NestApplication')
+    logger.log(`[${prefix + pid}] Server running on ${url}`)
+  })
+
+  if (module.hot) {
+    module.hot.accept()
+    module.hot.dispose(() => app.close())
+  }
 }
 
-// 启动应用
-bootstrap();
+bootstrap()

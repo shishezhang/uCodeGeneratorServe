@@ -1,164 +1,381 @@
-import { Injectable, NotFoundException, Logger, ConflictException } from '@nestjs/common';
-import { InjectRepository } from '@nestjs/typeorm';
-import { Repository } from 'typeorm';
-import { CreateUserDto } from './dto/create-user.dto';
-import { UpdateUserDto } from './dto/update-user.dto';
-import { User } from './entities/user.entity';
+import { BadRequestException, Injectable } from '@nestjs/common'
+import { InjectEntityManager, InjectRepository } from '@nestjs/typeorm'
+import Redis from 'ioredis'
+import { isEmpty, isNil } from 'lodash'
+import { EntityManager, In, Like, Repository } from 'typeorm'
 
-/**
- * 用户服务类
- * 负责处理用户相关的业务逻辑
- * 包括用户的增删改查操作
- */
+import { InjectRedis } from '~/common/decorators/inject-redis.decorator'
+
+import { BusinessException } from '~/common/exceptions/biz.exception'
+import { ErrorEnum } from '~/constants/error-code.constant'
+import { ROOT_ROLE_ID, SYS_USER_INITPASSWORD } from '~/constants/system.constant'
+import { genAuthPermKey, genAuthPVKey, genAuthTokenKey, genOnlineUserKey } from '~/helper/genRedisKey'
+
+import { paginate } from '~/helper/paginate'
+import { Pagination } from '~/helper/paginate/pagination'
+import { AccountUpdateDto } from '~/modules/auth/dto/account.dto'
+import { RegisterDto } from '~/modules/auth/dto/auth.dto'
+import { QQService } from '~/shared/helper/qq.service'
+
+import { md5, randomValue } from '~/utils'
+
+import { AccessTokenEntity } from '../auth/entities/access-token.entity'
+import { DeptEntity } from '../system/dept/dept.entity'
+import { ParamConfigService } from '../system/param-config/param-config.service'
+import { RoleEntity } from '../system/role/role.entity'
+
+import { UserStatus } from './constant'
+import { PasswordUpdateDto } from './dto/password.dto'
+import { UserDto, UserQueryDto, UserUpdateDto } from './dto/user.dto'
+import { UserEntity } from './user.entity'
+import { AccountInfo } from './user.model'
+
 @Injectable()
 export class UserService {
-  // 日志记录器
-  private readonly logger = new Logger(UserService.name);
-
-  /**
-   * 构造函数
-   * 注入 User 实体的 Repository，用于数据库操作
-   */
   constructor(
-    @InjectRepository(User)
-    private readonly userRepository: Repository<User>,
+    @InjectRedis()
+    private readonly redis: Redis,
+    @InjectRepository(UserEntity)
+    private readonly userRepository: Repository<UserEntity>,
+    @InjectRepository(RoleEntity)
+    private readonly roleRepository: Repository<RoleEntity>,
+    @InjectEntityManager() private entityManager: EntityManager,
+    private readonly paramConfigService: ParamConfigService,
+    private readonly qqService: QQService,
   ) {}
 
-  /**
-   * 创建新用户
-   * @param createUserDto - 创建用户的数据
-   * @returns 创建成功的用户实体
-   * @throws ConflictException - 当用户名已存在时
-   */
-  async create(createUserDto: CreateUserDto): Promise<User> {
-    try {
-      this.logger.log(`Creating user: ${createUserDto.username}`);
-      
-      // 检查用户名是否已存在
-      const existingUser = await this.userRepository.findOne({
-        where: { username: createUserDto.username },
-      });
+  async findUserById(id: number): Promise<UserEntity | undefined> {
+    return this.userRepository
+      .createQueryBuilder('user')
+      .where({
+        id,
+        status: UserStatus.Enabled,
+      })
+      .getOne()
+  }
 
-      if (existingUser) {
-        throw new ConflictException('Username already exists');
+  async findUserByUserName(username: string): Promise<UserEntity | undefined> {
+    return this.userRepository
+      .createQueryBuilder('user')
+      .where({
+        username,
+        status: UserStatus.Enabled,
+      })
+      .getOne()
+  }
+
+  /**
+   * 获取用户信息
+   * @param uid user id
+   */
+  async getAccountInfo(uid: number): Promise<AccountInfo> {
+    const user: UserEntity = await this.userRepository
+      .createQueryBuilder('user')
+      .leftJoinAndSelect('user.roles', 'role')
+      .where(`user.id = :uid`, { uid })
+      .getOne()
+
+    if (isEmpty(user))
+      throw new BusinessException(ErrorEnum.USER_NOT_FOUND)
+
+    delete user?.psalt
+
+    return user
+  }
+
+  /**
+   * 更新个人信息
+   */
+  async updateAccountInfo(uid: number, info: AccountUpdateDto): Promise<void> {
+    const user = await this.userRepository.findOneBy({ id: uid })
+    if (isEmpty(user))
+      throw new BusinessException(ErrorEnum.USER_NOT_FOUND)
+
+    const data = {
+      ...(info.nickname ? { nickname: info.nickname } : null),
+      ...(info.avatar ? { avatar: info.avatar } : null),
+      ...(info.email ? { email: info.email } : null),
+      ...(info.phone ? { phone: info.phone } : null),
+      ...(info.qq ? { qq: info.qq } : null),
+      ...(info.remark ? { remark: info.remark } : null),
+    }
+
+    if (!info.avatar && info.qq) {
+      // 如果qq不等于原qq，则更新qq头像
+      if (info.qq !== user.qq)
+        data.avatar = await this.qqService.getAvater(info.qq)
+    }
+
+    await this.userRepository.update(uid, data)
+  }
+
+  /**
+   * 更改密码
+   */
+  async updatePassword(uid: number, dto: PasswordUpdateDto): Promise<void> {
+    const user = await this.userRepository.findOneBy({ id: uid })
+    if (isEmpty(user))
+      throw new BusinessException(ErrorEnum.USER_NOT_FOUND)
+
+    const comparePassword = md5(`${dto.oldPassword}${user.psalt}`)
+    // 原密码不一致，不允许更改
+    if (user.password !== comparePassword)
+      throw new BusinessException(ErrorEnum.PASSWORD_MISMATCH)
+
+    const password = md5(`${dto.newPassword}${user.psalt}`)
+    await this.userRepository.update({ id: uid }, { password })
+    await this.upgradePasswordV(user.id)
+  }
+
+  /**
+   * 直接更改密码
+   */
+  async forceUpdatePassword(uid: number, password: string): Promise<void> {
+    const user = await this.userRepository.findOneBy({ id: uid })
+
+    const newPassword = md5(`${password}${user.psalt}`)
+    await this.userRepository.update({ id: uid }, { password: newPassword })
+    await this.upgradePasswordV(user.id)
+  }
+
+  /**
+   * 增加系统用户，如果返回false则表示已存在该用户
+   */
+  async create({
+    username,
+    password,
+    roleIds,
+    deptId,
+    ...data
+  }: UserDto): Promise<void> {
+    const exists = await this.userRepository.findOneBy({
+      username,
+    })
+    if (!isEmpty(exists))
+      throw new BusinessException(ErrorEnum.SYSTEM_USER_EXISTS)
+
+    await this.entityManager.transaction(async (manager) => {
+      const salt = randomValue(32)
+
+      if (!password) {
+        const initPassword = await this.paramConfigService.findValueByKey(
+          SYS_USER_INITPASSWORD,
+        )
+        password = md5(`${initPassword ?? '123456'}${salt}`)
       }
+      else {
+        password = md5(`${password ?? '123456'}${salt}`)
+      }
+      const u = manager.create(UserEntity, {
+        username,
+        password,
+        ...data,
+        psalt: salt,
+        roles: await this.roleRepository.findBy({ id: In(roleIds) }),
+        dept: await DeptEntity.findOneBy({ id: deptId }),
+      })
 
-      // 创建用户实体并保存到数据库
-      const user = this.userRepository.create(createUserDto);
-      await this.userRepository.save(user);
-
-      this.logger.log(`User created successfully: ${user.id}`);
-      return user;
-    } catch (error) {
-      this.logger.error(`Failed to create user: ${error.message}`);
-      throw error;
-    }
-  }
-
-  /**
-   * 获取所有用户列表
-   * @returns 用户数组，按创建时间降序排列
-   */
-  async findAll(): Promise<User[]> {
-    this.logger.log('Fetching all users');
-    return this.userRepository.find({
-      order: { createdAt: 'DESC' },  // 按创建时间降序
-    });
-  }
-
-  /**
-   * 根据ID获取单个用户
-   * @param id - 用户ID
-   * @returns 用户实体
-   * @throws NotFoundException - 当用户不存在时
-   */
-  async findOne(id: number): Promise<User> {
-    this.logger.log(`Fetching user with id: ${id}`);
-    const user = await this.userRepository.findOne({
-      where: { id },
-    });
-
-    if (!user) {
-      throw new NotFoundException(`User with ID ${id} not found`);
-    }
-
-    return user;
+      const result = await manager.save(u)
+      return result
+    })
   }
 
   /**
    * 更新用户信息
-   * @param id - 用户ID
-   * @param updateUserDto - 要更新的用户数据
-   * @returns 更新后的用户实体
-   * @throws NotFoundException - 当用户不存在时
-   * @throws ConflictException - 当新用户名已被其他用户使用时
    */
-  async update(id: number, updateUserDto: UpdateUserDto): Promise<User> {
-    try {
-      this.logger.log(`Updating user with id: ${id}`);
-      
-      // 检查用户是否存在
-      const user = await this.findOne(id);
+  async update(
+    id: number,
+    { password, deptId, roleIds, status, ...data }: UserUpdateDto,
+  ): Promise<void> {
+    await this.entityManager.transaction(async (manager) => {
+      if (password)
+        await this.forceUpdatePassword(id, password)
 
-      // 如果要更新用户名，检查新用户名是否已被占用
-      if (updateUserDto.username) {
-        const existingUser = await this.userRepository.findOne({
-          where: { username: updateUserDto.username },
-        });
+      await manager.update(UserEntity, id, {
+        ...data,
+        status,
+      })
 
-        if (existingUser && existingUser.id !== id) {
-          throw new ConflictException('Username already exists');
-        }
+      const user = await this.userRepository
+        .createQueryBuilder('user')
+        .leftJoinAndSelect('user.roles', 'roles')
+        .leftJoinAndSelect('user.dept', 'dept')
+        .where('user.id = :id', { id })
+        .getOne()
+      if (roleIds) {
+        await manager
+          .createQueryBuilder()
+          .relation(UserEntity, 'roles')
+          .of(id)
+          .addAndRemove(roleIds, user.roles)
+      }
+      if (deptId) {
+        await manager
+          .createQueryBuilder()
+          .relation(UserEntity, 'dept')
+          .of(id)
+          .set(deptId)
       }
 
-      // 合并更新数据并保存
-      Object.assign(user, updateUserDto);
-      await this.userRepository.save(user);
+      if (status === 0) {
+        // 禁用状态
+        await this.forbidden(id)
+      }
+    })
+  }
 
-      this.logger.log(`User updated successfully: ${id}`);
-      return user;
-    } catch (error) {
-      this.logger.error(`Failed to update user: ${error.message}`);
-      throw error;
+  /**
+   * 查找用户信息
+   * @param id 用户id
+   */
+  async info(id: number): Promise<UserEntity> {
+    const user = await this.userRepository
+      .createQueryBuilder('user')
+      .leftJoinAndSelect('user.roles', 'roles')
+      .leftJoinAndSelect('user.dept', 'dept')
+      .where('user.id = :id', { id })
+      .getOne()
+
+    delete user.password
+    delete user.psalt
+
+    return user
+  }
+
+  /**
+   * 根据ID列表删除用户
+   */
+  async delete(userIds: number[]): Promise<void | never> {
+    const rootUserId = await this.findRootUserId()
+    if (userIds.includes(rootUserId))
+      throw new BadRequestException('不能删除root用户!')
+
+    await this.userRepository.delete(userIds)
+  }
+
+  /**
+   * 查找超管的用户ID
+   */
+  async findRootUserId(): Promise<number> {
+    const user = await this.userRepository.findOneBy({
+      roles: { id: ROOT_ROLE_ID },
+    })
+    return user.id
+  }
+
+  /**
+   * 查询用户列表
+   */
+  async list({
+    page,
+    pageSize,
+    username,
+    nickname,
+    deptId,
+    email,
+    status,
+  }: UserQueryDto): Promise<Pagination<UserEntity>> {
+    const queryBuilder = this.userRepository
+      .createQueryBuilder('user')
+      .leftJoinAndSelect('user.dept', 'dept')
+      .leftJoinAndSelect('user.roles', 'role')
+      // .where('user.id NOT IN (:...ids)', { ids: [rootUserId, uid] })
+      .where({
+        ...(username ? { username: Like(`%${username}%`) } : null),
+        ...(nickname ? { nickname: Like(`%${nickname}%`) } : null),
+        ...(email ? { email: Like(`%${email}%`) } : null),
+        ...(!isNil(status) ? { status } : null),
+      })
+
+    if (deptId)
+      queryBuilder.andWhere('dept.id = :deptId', { deptId })
+
+    return paginate<UserEntity>(queryBuilder, {
+      page,
+      pageSize,
+    })
+  }
+
+  /**
+   * 禁用用户
+   */
+  async forbidden(uid: number, accessToken?: string): Promise<void> {
+    await this.redis.del(genAuthPVKey(uid))
+    await this.redis.del(genAuthTokenKey(uid))
+    await this.redis.del(genAuthPermKey(uid))
+    if (accessToken) {
+      const token = await AccessTokenEntity.findOne({
+        where: { value: accessToken },
+      })
+      this.redis.del(genOnlineUserKey(token.id))
     }
   }
 
   /**
-   * 删除用户
-   * @param id - 用户ID
-   * @returns 被删除的用户实体
-   * @throws NotFoundException - 当用户不存在时
+   * 禁用多个用户
    */
-  async remove(id: number): Promise<User> {
-    try {
-      this.logger.log(`Deleting user with id: ${id}`);
-      
-      // 检查用户是否存在
-      const user = await this.findOne(id);
-
-      // 从数据库中删除用户
-      await this.userRepository.remove(user);
-
-      this.logger.log(`User deleted successfully: ${id}`);
-      return user;
-    } catch (error) {
-      this.logger.error(`Failed to delete user: ${error.message}`);
-      throw error;
+  async multiForbidden(uids: number[]): Promise<void> {
+    if (uids) {
+      const pvs: string[] = []
+      const ts: string[] = []
+      const ps: string[] = []
+      uids.forEach((uid) => {
+        pvs.push(genAuthPVKey(uid))
+        ts.push(genAuthTokenKey(uid))
+        ps.push(genAuthPermKey(uid))
+      })
+      await this.redis.del(pvs)
+      await this.redis.del(ts)
+      await this.redis.del(ps)
     }
   }
 
   /**
-   * 根据用户名查找用户
-   * 用于登录时验证用户
-   * 
-   * @param username - 用户名
-   * @returns 用户实体(包含密码) 或 null
+   * 升级用户版本密码
    */
-  async findByUsername(username: string): Promise<User | null> {
-    this.logger.log(`查询用户: ${username}`);
-    
-    return this.userRepository.findOne({
-      where: { username },
-    });
+  async upgradePasswordV(id: number): Promise<void> {
+    // admin:passwordVersion:${param.id}
+    const v = await this.redis.get(genAuthPVKey(id))
+    if (!isEmpty(v))
+      await this.redis.set(genAuthPVKey(id), Number.parseInt(v) + 1)
+  }
+
+  /**
+   * 判断用户名是否存在
+   */
+  async exist(username: string) {
+    const user = await this.userRepository.findOneBy({ username })
+    if (isNil(user))
+      throw new BusinessException(ErrorEnum.SYSTEM_USER_EXISTS)
+
+    return true
+  }
+
+  /**
+   * 注册
+   */
+  async register({ username, ...data }: RegisterDto): Promise<void> {
+    const exists = await this.userRepository.findOneBy({
+      username,
+    })
+    if (!isEmpty(exists))
+      throw new BusinessException(ErrorEnum.SYSTEM_USER_EXISTS)
+
+    await this.entityManager.transaction(async (manager) => {
+      const salt = randomValue(32)
+
+      const password = md5(`${data.password ?? 'a123456'}${salt}`)
+
+      const u = manager.create(UserEntity, {
+        username,
+        password,
+        status: 1,
+        psalt: salt,
+      })
+
+      const user = await manager.save(u)
+
+      return user
+    })
   }
 }

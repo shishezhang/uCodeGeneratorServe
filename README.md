@@ -1,147 +1,192 @@
-# uCode Generator Server
+# nest-admin
 
-RESTful API服务端,基于Nest.js框架构建。
+![](https://img.shields.io/github/commit-activity/m/buqiyuan/nest-admin) ![](https://img.shields.io/github/license/buqiyuan/nest-admin) ![](https://img.shields.io/github/repo-size/buqiyuan/nest-admin) ![](https://img.shields.io/github/languages/top/buqiyuan/nest-admin)
 
-## 技术栈
+**基于 NestJs + TypeScript + TypeORM + Redis + MySql + Vue3 + Ant Design Vue 编写的一款简单高效的前后端分离的权限管理系统。希望这个项目在全栈的路上能够帮助到你。**
 
-- **框架**: Nest.js 11.x
-- **语言**: TypeScript
-- **数据库**: MySQL
-- **ORM**: TypeORM
-- **API文档**: Swagger/OpenAPI
-- **验证**: class-validator & class-transformer
-- **包管理**: pnpm
+- 前端项目地址：[传送门](https://github.com/buqiyuan/vue3-antdv-admin)
 
-## 功能特性
+## 演示地址
 
-- ✅ 模块化架构设计
-- ✅ RESTful API规范
-- ✅ Swagger自动生成API文档
-- ✅ 全局异常处理
-- ✅ 请求数据验证
-- ✅ 配置管理(环境变量)
-- ✅ 日志系统
-- ✅ 用户管理模块
-- ✅ 角色管理模块
+<ul>
+  <li>
+    <details>
+      <summary>
+        <a href="https://vue3-antdv-admin.pages.dev/" target="_blank">
+        https://vue3-antdv-admin.pages.dev/
+        </a>（墙内）
+      </summary>
+      只读，可以完整地预览项目的初始效果
+    </details>
+  </li>
+  <li>
+    <details>
+      <summary>
+        <a href="https://vue3-antd-admin.vercel.app/" target="_blank">
+        https://vue3-antd-admin.vercel.app/
+        </a>（墙外）
+      </summary>
+      <ul>
+        <li>
+        可随意 CRUD，所以你看到的数据可能已经被其他人修改过，而非项目得初始效果，并且数据库的数据会在每天凌晨 4.30 分重置一次。
+        </li>
+        <li>由于是白嫖的国外服务器资源，所以不保熟， 并可能还需要翻墙浏览。</li>
+      </ul>
+    </details>
+  </li>
+  <li>
+   <a href="https://nest-admin.buqiyuan.top/api-docs/" target="_blank">
+      Swagger 文档
+   </a>
+  </li>
+</ul>
+
+## 项目启动前的准备工作
+
+- sql 文件：[/deploy/sql/nest_admin.sql](https://github.com/buqiyuan/nest-admin/tree/main/deploy/sql/nest_admin.sql) 用于数据库初始化
+- 项目相关配置，如：配置 mysql 和 redis 连接
+  - 公共配置: [.env](https://github.com/buqiyuan/nest-admin/blob/main/.env)
+  - 开发环境: [.env.development](https://github.com/buqiyuan/nest-admin/blob/main/.env.development)
+  - 生产环境: [.env.production](https://github.com/buqiyuan/nest-admin/blob/main/.env.production)
 
 ## 环境要求
 
-- Node.js >= 20.x
-- pnpm >= 10.x
-- MySQL >= 8.0
+- `nodejs` `20`+
+- `docker` `20.x`+ ，其中 `docker compose`版本需要 `2.17.0`+
+- `mysql` `8.x`+
+- 使用 [`pnpm`](https://pnpm.io/zh/) 包管理器安装项目依赖
 
-## 快速开始
+演示环境账号密码：
 
-### 1. 安装依赖
+|   账号    |  密码  |    权限    |
+| :-------: | :----: | :--------: |
+| admin | a123456 | 超级管理员 |
+
+> 所有新建的用户初始密码都为 a123456
+
+本地部署账号密码：
+
+|   账号    |  密码  |    权限    |
+| :-------: | :----: | :--------: |
+| admin | a123456 | 超级管理员 |
+
+## 快速体验
+
+启动成功后，通过 <http://localhost:7001/api-docs/> 访问。
 
 ```bash
+pnpm docker:up
+# or
+docker compose --env-file .env --env-file .env.production up -d --no-build
+```
+
+停止并删除所有容器
+
+```bash
+pnpm docker:down
+# or
+docker compose --env-file .env --env-file .env.production down
+```
+
+删除镜像
+
+```bash
+pnpm docker:rmi
+# or
+docker rmi buqiyuan/nest-admin-server:stable
+```
+
+查看实时日志输出
+
+```bash
+pnpm docker:logs
+# or
+docker compose --env-file .env --env-file .env.production logs -f
+
+```
+
+## 本地开发
+
+- 获取项目代码
+
+```bash
+git clone https://github.com/buqiyuan/nest-admin
+```
+
+- 【可选】如果你是新手，还不太会搭建`mysql/redis`，你可以使用 `Docker` 启动指定服务供本地开发时使用, 例如：
+
+```bash
+# 启动MySql服务
+docker compose --env-file .env --env-file .env.development run -d --service-ports mysql
+# 启动Redis服务
+docker compose --env-file .env --env-file .env.development run -d --service-ports redis
+```
+
+- 安装依赖
+
+```bash
+cd nest-admin
+
 pnpm install
+
 ```
 
-### 2. 配置环境变量
-
-复制 `.env.example` 文件为 `.env`,并配置数据库连接:
+- 运行
+  启动成功后，通过 <http://localhost:7001/api-docs/> 访问。
 
 ```bash
-cp .env.example .env
+pnpm dev
 ```
 
-编辑 `.env` 文件:
-
-```env
-NODE_ENV=development
-PORT=3000
-DB_HOST=localhost
-DB_PORT=3306
-DB_USERNAME=root
-DB_PASSWORD=your_password
-DB_DATABASE=ucode_generator
-```
-
-### 3. 启动应用
-
-**注意**: TypeORM 在开发模式下会自动同步表结构到数据库,无需手动创建表。
+- 打包
 
 ```bash
-# 开发模式(热重载)
-pnpm run start:dev
-
-# 生产模式
-pnpm run build
-pnpm run start:prod
+pnpm build
 ```
 
-应用启动后访问:
-- API服务: http://localhost:3000/api
-- Swagger文档: http://localhost:3000/api-docs
+## 数据库迁移
 
-## 可用脚本
+1. 更新数据库(或初始化数据)
 
 ```bash
-# 开发
-pnpm run start:dev          # 开发模式(监听文件变化)
-pnpm run start:debug        # 调试模式
-
-# 构建
-pnpm run build              # 构建生产版本
-
-# 测试
-pnpm run test               # 单元测试
-pnpm run test:e2e           # E2E测试
-pnpm run test:cov           # 测试覆盖率
-
-# TypeORM (可选)
-pnpm run typeorm            # TypeORM CLI
-
-# 代码质量
-pnpm run lint               # ESLint检查
-pnpm run format             # Prettier格式化
+pnpm migration:run
 ```
 
-## 项目结构
+2. 生成迁移
 
-```
-src/
-├── common/                 # 公共模块
-│   └── filters/           # 全局过滤器
-├── config/                # 配置模块
-├── modules/               # 业务模块
-│   ├── user/             # 用户模块
-│   │   ├── dto/          # 数据传输对象
-│   │   ├── entities/     # TypeORM实体定义
-│   │   ├── user.controller.ts
-│   │   ├── user.service.ts
-│   │   └── user.module.ts
-│   └── role/             # 角色模块
-│       ├── dto/          # 数据传输对象
-│       ├── entities/     # TypeORM实体定义
-│       ├── role.controller.ts
-│       ├── role.service.ts
-│       └── role.module.ts
-├── app.module.ts         # 根模块
-└── main.ts              # 应用入口
+```bash
+pnpm migration:generate
 ```
 
-## API文档
+3. 回滚到最后一次更新
 
-启动应用后,访问 http://localhost:3000/api-docs 查看完整的API文档。
+```bash
+pnpm migration:revert
+```
 
-### 用户管理API
+更多细节，请移步至[官方文档](https://typeorm.io/migrations)
 
-- `POST /api/users` - 创建用户
-- `GET /api/users` - 获取用户列表
-- `GET /api/users/:id` - 获取单个用户
-- `PATCH /api/users/:id` - 更新用户
-- `DELETE /api/users/:id` - 删除用户
+> [!TIP]
+> 如果你的`实体类`或`数据库配置`有更新，请执行`npm run build`后再进行数据库迁移相关操作。
 
-### 角色管理API
+## 系统截图
 
-- `POST /api/roles` - 创建角色
-- `GET /api/roles` - 获取角色列表
-- `GET /api/roles/:id` - 获取单个角色
-- `PATCH /api/roles/:id` - 更新角色
-- `DELETE /api/roles/:id` - 删除角色
+![](https://s1.ax1x.com/2021/12/11/oTi1nf.png)
 
-## License
+![](https://s1.ax1x.com/2021/12/11/oTithj.png)
 
-MIT
+![](https://s1.ax1x.com/2021/12/11/oTirHU.png)
+
+![](https://s1.ax1x.com/2021/12/11/oTia3n.png)
+
+### 欢迎 Star && PR
+
+**如果项目有帮助到你可以点个 Star 支持下。有更好的实现欢迎 PR。**
+
+### 致谢
+
+- [sf-nest-admin](https://github.com/hackycy/sf-nest-admin)
+
+### LICENSE
+
+[MIT](LICENSE)

@@ -1,131 +1,159 @@
-import { Injectable, UnauthorizedException, Logger } from '@nestjs/common';
-import { JwtService } from '@nestjs/jwt';
-import { UserService } from '../user/user.service';
-import { LoginDto } from './dto/login.dto';
-import { LoginResponseDto } from './dto/login-response.dto';
-import { JwtPayload } from './interfaces/jwt-payload.interface';
-import * as bcrypt from 'bcrypt';
+import { Inject, Injectable } from '@nestjs/common'
+import Redis from 'ioredis'
 
-/**
- * 认证服务
- * 
- * 负责处理用户登录、token生成等认证相关业务逻辑
- */
+import { isEmpty } from 'lodash'
+import { InjectRedis } from '~/common/decorators/inject-redis.decorator'
+
+import { BusinessException } from '~/common/exceptions/biz.exception'
+
+import { AppConfig, IAppConfig, ISecurityConfig, SecurityConfig } from '~/config'
+import { ErrorEnum } from '~/constants/error-code.constant'
+import { genAuthPermKey, genAuthPVKey, genAuthTokenKey, genTokenBlacklistKey } from '~/helper/genRedisKey'
+
+import { UserService } from '~/modules/user/user.service'
+
+import { md5 } from '~/utils'
+
+import { LoginLogService } from '../system/log/services/login-log.service'
+import { MenuService } from '../system/menu/menu.service'
+import { RoleService } from '../system/role/role.service'
+
+import { TokenService } from './services/token.service'
+
 @Injectable()
 export class AuthService {
-  private readonly logger = new Logger(AuthService.name);
-
   constructor(
-    private readonly userService: UserService,
-    private readonly jwtService: JwtService,
+    @InjectRedis() private readonly redis: Redis,
+    private menuService: MenuService,
+    private roleService: RoleService,
+    private userService: UserService,
+    private loginLogService: LoginLogService,
+    private tokenService: TokenService,
+    @Inject(SecurityConfig.KEY) private securityConfig: ISecurityConfig,
+    @Inject(AppConfig.KEY) private appConfig: IAppConfig,
   ) {}
 
-  /**
-   * 用户登录
-   * 
-   * @param loginDto - 登录信息
-   * @returns 包含JWT token的登录响应
-   * @throws UnauthorizedException - 用户名或密码错误
-   */
-  async login(loginDto: LoginDto): Promise<LoginResponseDto> {
-    this.logger.log(`用户尝试登录: ${loginDto.loginName}`);
+  async validateUser(credential: string, password: string): Promise<any> {
+    const user = await this.userService.findUserByUserName(credential)
 
-    const user = await this.validateUser(
-      loginDto.loginName,
-      loginDto.password,
-    );
+    if (isEmpty(user))
+      throw new BusinessException(ErrorEnum.USER_NOT_FOUND)
 
-    if (!user) {
-      this.logger.warn(`登录失败: 用户名或密码错误 - ${loginDto.loginName}`);
-      throw new UnauthorizedException('用户名或密码错误');
+    const comparePassword = md5(`${password}${user.psalt}`)
+    if (user.password !== comparePassword)
+      throw new BusinessException(ErrorEnum.INVALID_USERNAME_PASSWORD)
+
+    if (user) {
+      const { password, ...result } = user
+      return result
     }
 
-    const token = await this.generateToken(user);
-
-    this.logger.log(`用户登录成功: ${user.username} (ID: ${user.id})`);
-
-    return token;
+    return null
   }
 
   /**
-   * 验证用户名和密码
-   * 
-   * @param loginName - 登录名
-   * @param password - 密码(明文)
-   * @returns 用户信息或null
+   * 获取登录JWT
+   * 返回null则账号密码有误，不存在该用户
    */
-  async validateUser(loginName: string, password: string): Promise<any> {
-    const user = await this.userService.findByUsername(loginName);
+  async login(
+    username: string,
+    password: string,
+    ip: string,
+    ua: string,
+  ): Promise<string> {
+    const user = await this.userService.findUserByUserName(username)
+    if (isEmpty(user))
+      throw new BusinessException(ErrorEnum.INVALID_USERNAME_PASSWORD)
 
-    if (!user) {
-      return null;
-    }
+    const comparePassword = md5(`${password}${user.psalt}`)
+    if (user.password !== comparePassword)
+      throw new BusinessException(ErrorEnum.INVALID_USERNAME_PASSWORD)
 
-    const isPasswordValid = await bcrypt.compare(password, user.password);
+    const roleIds = await this.roleService.getRoleIdsByUser(user.id)
 
-    if (!isPasswordValid) {
-      return null;
-    }
+    const roles = await this.roleService.getRoleValues(roleIds)
 
-    const { password: _, ...result } = user;
-    return result;
+    // 包含access_token和refresh_token
+    const token = await this.tokenService.generateAccessToken(user.id, roles)
+
+    await this.redis.set(genAuthTokenKey(user.id), token.accessToken, 'EX', this.securityConfig.jwtExprire)
+
+    // 设置密码版本号 当密码修改时，版本号+1
+    await this.redis.set(genAuthPVKey(user.id), 1)
+
+    // 设置菜单权限
+    const permissions = await this.menuService.getPermissions(user.id)
+    await this.setPermissionsCache(user.id, permissions)
+
+    await this.loginLogService.create(user.id, ip, ua)
+
+    return token.accessToken
   }
 
   /**
-   * 生成JWT token
-   * 
-   * @param user - 用户信息
-   * @returns 登录响应DTO,包含token和过期时间
+   * 效验账号密码
    */
-  async generateToken(user: any): Promise<LoginResponseDto> {
-    const payload: JwtPayload = {
-      sub: user.id,
-      loginName: user.username,
-    };
+  async checkPassword(username: string, password: string) {
+    const user = await this.userService.findUserByUserName(username)
 
-    const accessToken = this.jwtService.sign(payload);
+    const comparePassword = md5(`${password}${user.psalt}`)
+    if (user.password !== comparePassword)
+      throw new BusinessException(ErrorEnum.INVALID_USERNAME_PASSWORD)
+  }
 
-    return {
-      tokenValue: accessToken,
-      tokenType: 'Bearer',
-      expiresIn: 3600,
-    };
+  async loginLog(uid: number, ip: string, ua: string) {
+    await this.loginLogService.create(uid, ip, ua)
   }
 
   /**
-   * 获取登录用户信息
-   * 
-   * @param userId - 用户ID(从JWT token中提取)
-   * @returns 用户完整信息
+   * 重置密码
    */
-  async getLoginUserInfo(userId: number) {
-    const user = await this.userService.findOne(userId);
+  async resetPassword(username: string, password: string) {
+    const user = await this.userService.findUserByUserName(username)
 
-    if (!user) {
-      throw new UnauthorizedException('用户不存在');
-    }
-
-    return {
-      user: {
-        userId: user.id,
-        loginName: user.username,
-        nickname: user.username,
-        sex: '1',
-        avatar: '',
-      },
-      roles: ['USER'],
-      buttons: [],
-      permissions: '*',
-    };
+    await this.userService.forceUpdatePassword(user.id, password)
   }
 
   /**
-   * 密码加密工具方法
-   * 
-   * @param password - 明文密码
-   * @returns 加密后的密码哈希
+   * 清除登录状态信息
    */
-  async hashPassword(password: string): Promise<string> {
-    return bcrypt.hash(password, 10);
+  async clearLoginStatus(user: IAuthUser, accessToken: string): Promise<void> {
+    const exp = user.exp ? (user.exp - Date.now() / 1000).toFixed(0) : this.securityConfig.jwtExprire
+    await this.redis.set(genTokenBlacklistKey(accessToken), accessToken, 'EX', exp)
+    if (this.appConfig.multiDeviceLogin)
+      await this.tokenService.removeAccessToken(accessToken)
+    else
+      await this.userService.forbidden(user.uid, accessToken)
+  }
+
+  /**
+   * 获取菜单列表
+   */
+  async getMenus(uid: number) {
+    return this.menuService.getMenus(uid)
+  }
+
+  /**
+   * 获取权限列表
+   */
+  async getPermissions(uid: number): Promise<string[]> {
+    return this.menuService.getPermissions(uid)
+  }
+
+  async getPermissionsCache(uid: number): Promise<string[]> {
+    const permissionString = await this.redis.get(genAuthPermKey(uid))
+    return permissionString ? JSON.parse(permissionString) : []
+  }
+
+  async setPermissionsCache(uid: number, permissions: string[]): Promise<void> {
+    await this.redis.set(genAuthPermKey(uid), JSON.stringify(permissions))
+  }
+
+  async getPasswordVersionByUid(uid: number): Promise<string> {
+    return this.redis.get(genAuthPVKey(uid))
+  }
+
+  async getTokenByUid(uid: number): Promise<string> {
+    return this.redis.get(genAuthTokenKey(uid))
   }
 }
