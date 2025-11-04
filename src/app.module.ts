@@ -18,7 +18,6 @@ import { TransformInterceptor } from './common/interceptors/transform.intercepto
 import { AuthModule } from './modules/auth/auth.module'
 import { JwtAuthGuard } from './modules/auth/guards/jwt-auth.guard'
 import { RbacGuard } from './modules/auth/guards/rbac.guard'
-import { GeneratorModule } from './modules/generator/generator.module'
 import { HealthModule } from './modules/health/health.module'
 import { NetdiskModule } from './modules/netdisk/netdisk.module'
 import { SseModule } from './modules/sse/sse.module'
@@ -67,7 +66,7 @@ import { SocketModule } from './socket/socket.module'
     NetdiskModule,
 
     // biz
-    GeneratorModule,
+
     // end biz
 
     TodoModule,
